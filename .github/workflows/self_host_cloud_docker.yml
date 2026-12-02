@@ -328,8 +328,10 @@ jobs:
           platforms: ${{ matrix.job.docker_platform }}
           push: false
           load: true
-          cache-from: type=gha,scope=gotrue-${{ matrix.job.name }}
-          cache-to: type=gha,mode=max,scope=gotrue-${{ matrix.job.name }}
+          # No layer cache: the runtime stage runs `apk upgrade`, and a cached copy of that
+          # layer would publish yesterday's Alpine packages under a new tag. The base image
+          # digest rarely changes when Alpine ships a fix, so the cache key would not either.
+          pull: true
           tags: |
             appflowyinc/gotrue:${{ env.GIT_TAG }}-${{ matrix.job.name }}
             appflowyinc/gotrue:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
