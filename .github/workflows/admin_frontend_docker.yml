@@ -83,6 +83,12 @@ jobs:
           platforms: ${{ matrix.job.platform }}
           file: ./apps/super/Dockerfile
           push: true
+          # The `runner` stage of apps/super/Dockerfile runs `apk upgrade`. Rebuild it on every
+          # release so a new tag never carries Alpine packages from a cached layer; the `build`
+          # stage keeps its cache. BuildKit ignores a filter that matches no stage, so keep
+          # this name in step with the Dockerfile.
+          pull: true
+          no-cache-filters: runner
           cache-from: type=gha,scope=admin_frontend-${{ matrix.job.arch }}
           cache-to: type=gha,mode=max,scope=admin_frontend-${{ matrix.job.arch }}
           tags: |
