@@ -50,9 +50,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-website
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # AppFlowy-website is private: this run's GITHUB_TOKEN cannot read other repositories.
+          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           ref: ${{ github.event.inputs.website_branch }}
           fetch-depth: 1
+          # No later step uses git, so keep the admin token out of .git/config (and the build context).
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
