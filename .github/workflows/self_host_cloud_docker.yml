@@ -1,5 +1,5 @@
 name: Self-Hosted AppFlowy Cloud Docker Images
-run-name: Build Self-Hosted ${{ github.event.inputs.custom_tag }} - Push ${{ github.event.inputs.push_appflowy_cloud == 'true' && '☁️' || '' }}${{ github.event.inputs.push_gotrue == 'true' && '🔐' || '' }}${{ github.event.inputs.push_appflowy_ai == 'true' && '🤖' || '' }}${{ github.event.inputs.push_appflowy_search == 'true' && '🔍' || '' }}${{ github.event.inputs.push_appflowy_mcp == 'true' && '🔌' || '' }}${{ github.event.inputs.push_appflowy_log_collector == 'true' && '📜' || '' }}${{ github.event.inputs.push_appflowy_backup == 'true' && '💾' || '' }} ${{ github.event.inputs.tag_latest == 'true' && 'latest' || '' }}
+run-name: Build Self-Hosted ${{ github.event.inputs.custom_tag }} - Push ${{ github.event.inputs.push_appflowy_cloud == 'true' && '☁️' || '' }}${{ github.event.inputs.push_gotrue == 'true' && '🔐' || '' }}${{ github.event.inputs.push_appflowy_ai == 'true' && '🤖' || '' }}${{ github.event.inputs.push_appflowy_search == 'true' && '🔍' || '' }}${{ github.event.inputs.push_appflowy_mcp == 'true' && '🔌' || '' }}${{ github.event.inputs.push_appflowy_log_collector == 'true' && '📜' || '' }}${{ github.event.inputs.push_appflowy_backup == 'true' && '💾' || '' }} ${{ (inputs.test_build || endsWith(inputs.custom_tag, '_test')) && '(test only)' || inputs.tag_latest && 'latest' || '' }}
 
 on:
   workflow_dispatch:
@@ -17,9 +17,14 @@ on:
         required: true
         default: "main"
       custom_tag:
-        description: "Custom tag to use (overrides automatic tag generation). Example: 0.9.8"
+        description: "Image version, e.g. 0.22.11. Test builds add _test automatically."
         required: true
         default: ""
+      test_build:
+        description: "Test build: append _test to every tag, skip latest and the commercial PR"
+        type: boolean
+        required: false
+        default: false
       push_gotrue:
         description: "Push GoTrue image to registry"
         type: boolean
@@ -61,7 +66,7 @@ on:
         required: false
         default: true 
       tag_latest:
-        description: "Also tag and publish 'latest'"
+        description: "Also publish 'latest' (ignored for test builds)"
         type: boolean
         required: false
         default: true
@@ -81,16 +86,63 @@ env:
   CI_APPFLOWY_CLOUD_FEATURES: "self-host-af"  # Define your features here
 
 jobs:
+  tags:
+    name: Resolve image tags
+    runs-on: ubuntu-22.04
+    permissions: {}
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      amd64: ${{ steps.resolve.outputs.amd64 }}
+      arm64v8: ${{ steps.resolve.outputs.arm64v8 }}
+      base: ${{ steps.resolve.outputs.base }}
+      suffix: ${{ steps.resolve.outputs.suffix }}
+      publish_latest: ${{ steps.resolve.outputs.publish_latest }}
+    steps:
+      - name: Validate the version and resolve publication tags
+        id: resolve
+        env:
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          TEST_BUILD: ${{ inputs.test_build || endsWith(inputs.custom_tag, '_test') }}
+          TAG_LATEST: ${{ inputs.tag_latest }}
+          BACKUP: ${{ inputs.push_appflowy_backup }}
+        run: |
+          # A manually supplied _test tag has the same safeguards as the checkbox.
+          # Put the marker last, including on architecture and PostgreSQL variants.
+          base="$CUSTOM_TAG"
+          suffix=''
+          if [[ "$TEST_BUILD" == true ]]; then
+            base="${base%_[Tt][Ee][Ss][Tt]}"
+            suffix='_test'
+            TAG_LATEST=false
+          fi
+          longest="$base-arm64v8$suffix"
+          if [[ "$BACKUP" == true ]]; then longest="$base-pg18-arm64v8$suffix"; fi
+          if [[ ! "$base" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ || ${#longest} -gt 128 ]]; then
+            echo '::error::Enter a valid Docker tag with room for the selected image suffixes.'
+            exit 1
+          fi
+          {
+            echo "version=$base$suffix"
+            echo "amd64=$base-amd64$suffix"
+            echo "arm64v8=$base-arm64v8$suffix"
+            echo "base=$base"
+            echo "suffix=$suffix"
+            echo "publish_latest=$TAG_LATEST"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$TEST_BUILD" == true ]]; then
+            printf 'Test images use `%s`. Latest tags and the commercial PR are skipped.\n' "$base$suffix" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # Backup has its own opt-in chain: skipped application test jobs must not block
   # its manifests, and every PostgreSQL variant must use the same source commit.
   appflowy_backup_prepare:
     if: ${{ inputs.push_appflowy_backup }}
+    needs: tags
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
-      version: ${{ steps.source.outputs.version }}
       postgres_variants: ${{ steps.source.outputs.postgres_variants }}
     steps:
       - name: Check out the selected Backup source
@@ -102,16 +154,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Resolve Backup source and validate version
+      - name: Resolve Backup source
         id: source
-        env:
-          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
-          if [[ ! "$CUSTOM_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ || ${#CUSTOM_TAG} -gt 115 ]]; then
-            echo '::error::Backup version must be a valid Docker tag with room for PostgreSQL and architecture suffixes'
-            exit 1
-          fi
-          printf 'sha=%s\nversion=%s\n' "$(git rev-parse --verify HEAD)" "$CUSTOM_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
           # PG16 retains ordinary tags; newer staging servers need distinct tags.
           printf 'postgres_variants=%s\n' \
             '[{"major":16,"suffix":""},{"major":17,"suffix":"-pg17"},{"major":18,"suffix":"-pg18"}]' >> "$GITHUB_OUTPUT"
@@ -119,7 +165,7 @@ jobs:
   appflowy_backup_image:
     name: Build Backup (PG${{ matrix.postgres.major }}, ${{ matrix.platform.arch }})
     if: ${{ inputs.push_appflowy_backup }}
-    needs: appflowy_backup_prepare
+    needs: [tags, appflowy_backup_prepare]
     runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
@@ -174,14 +220,14 @@ jobs:
           target: backup
           platforms: ${{ steps.platform.outputs.value }}
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ needs.appflowy_backup_prepare.outputs.version }}${{ matrix.postgres.suffix }}-${{ matrix.platform.arch }}
+          tags: ${{ env.IMAGE_NAME }}:${{ needs.tags.outputs.base }}${{ matrix.postgres.suffix }}-${{ matrix.platform.arch }}${{ needs.tags.outputs.suffix }}
           build-args: |
             POSTGRES_MAJOR=${{ env.POSTGRES_MAJOR }}
             BACKUP_BUILD_JOBS=2
           labels: |
             org.opencontainers.image.source=https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium
             org.opencontainers.image.revision=${{ needs.appflowy_backup_prepare.outputs.source_sha }}
-            org.opencontainers.image.version=${{ needs.appflowy_backup_prepare.outputs.version }}
+            org.opencontainers.image.version=${{ needs.tags.outputs.version }}
           provenance: false
           pull: true
 
@@ -221,7 +267,7 @@ jobs:
   appflowy_backup_manifest:
     name: Publish Backup manifest (PG${{ matrix.postgres.major }})
     if: ${{ inputs.push_appflowy_backup }}
-    needs: [appflowy_backup_prepare, appflowy_backup_image]
+    needs: [tags, appflowy_backup_prepare, appflowy_backup_image]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -231,7 +277,7 @@ jobs:
         postgres: ${{ fromJSON(needs.appflowy_backup_prepare.outputs.postgres_variants) }}
     env:
       IMAGE_NAME: appflowyinc/appflowy_backup
-      IMAGE_TAG: ${{ needs.appflowy_backup_prepare.outputs.version }}${{ matrix.postgres.suffix }}
+      IMAGE_TAG: ${{ needs.tags.outputs.base }}${{ matrix.postgres.suffix }}${{ needs.tags.outputs.suffix }}
       LATEST_TAG: latest${{ matrix.postgres.suffix }}
       POSTGRES_MAJOR: ${{ matrix.postgres.major }}
     steps:
@@ -254,7 +300,8 @@ jobs:
       - name: Publish the Backup version and optional latest manifest
         env:
           BUILD_ARM64: ${{ inputs.build_arm64 }}
-          TAG_LATEST: ${{ inputs.tag_latest }}
+          TAG_LATEST: ${{ needs.tags.outputs.publish_latest }}
+          TAG_SUFFIX: ${{ needs.tags.outputs.suffix }}
         run: |
           architectures=(amd64)
           if [[ "$BUILD_ARM64" == true ]]; then architectures+=(arm64v8); fi
@@ -278,7 +325,7 @@ jobs:
             printf -- '- Source commit: %s\n' '${{ needs.appflowy_backup_prepare.outputs.source_sha }}'
             printf -- '- PostgreSQL tools: %s; production target: backup\n' "$POSTGRES_MAJOR"
             for arch in "${architectures[@]}"; do
-              printf -- '- %s:%s-%s\n' "$IMAGE_NAME" "$IMAGE_TAG" "$arch"
+              printf -- '- %s:%s-%s%s\n' "$IMAGE_NAME" "${IMAGE_TAG%"$TAG_SUFFIX"}" "$arch" "$TAG_SUFFIX"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -288,7 +335,10 @@ jobs:
 
   gotrue_image:
     if: ${{ github.event.inputs.push_gotrue == 'true' }}
+    needs: tags
     runs-on: ${{ matrix.job.os }}
+    env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
     strategy:
       fail-fast: true
       matrix:
@@ -307,12 +357,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -333,14 +377,12 @@ jobs:
           # digest rarely changes when Alpine ships a fix, so the cache key would not either.
           pull: true
           tags: |
-            appflowyinc/gotrue:${{ env.GIT_TAG }}-${{ matrix.job.name }}
-            appflowyinc/gotrue:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
+            appflowyinc/gotrue:${{ env.ARCH_TAG }}
 
       - name: Save GoTrue image locally
         run: |
           mkdir -p /tmp/docker-images
-          docker save appflowyinc/gotrue:${{ env.GIT_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/gotrue_${{ matrix.job.name }}.tar.gz
-          docker save appflowyinc/gotrue:${{ env.LATEST_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/gotrue_latest_${{ matrix.job.name }}.tar.gz
+          docker save appflowyinc/gotrue:${{ env.ARCH_TAG }} | gzip > /tmp/docker-images/gotrue_${{ matrix.job.name }}.tar.gz
 
       - name: Upload GoTrue image as artifact
         uses: actions/upload-artifact@v4
@@ -355,18 +397,14 @@ jobs:
   gotrue_push:
     runs-on: ubuntu-22.04
     if: ${{ github.event.inputs.push_gotrue == 'true' }}
-    needs: [gotrue_image]
+    needs: [tags, gotrue_image]
+    env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
     strategy:
       fail-fast: true
       matrix:
         job: ${{ fromJson(github.event.inputs.build_arm64 == 'true' && '[{"name":"amd64"},{"name":"arm64v8"}]' || '[{"name":"amd64"}]') }}
     steps:
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Download GoTrue image
         uses: actions/download-artifact@v4
         with:
@@ -382,11 +420,11 @@ jobs:
       - name: Load and Push GoTrue
         run: |
           docker load < /tmp/docker-images/gotrue_${{ matrix.job.name }}.tar.gz
-          docker load < /tmp/docker-images/gotrue_latest_${{ matrix.job.name }}.tar.gz || true
-          if [[ "${{ github.event.inputs.tag_latest }}" == "true" ]]; then
+          if [[ "${{ needs.tags.outputs.publish_latest }}" == "true" ]]; then
+            docker tag appflowyinc/gotrue:${{ env.ARCH_TAG }} appflowyinc/gotrue:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
             docker push appflowyinc/gotrue:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
           fi
-          docker push appflowyinc/gotrue:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+          docker push appflowyinc/gotrue:${{ env.ARCH_TAG }}
 
       - name: Logout from Docker Hub
         if: always()
@@ -395,7 +433,7 @@ jobs:
   gotrue_manifest:
     runs-on: ubuntu-22.04
     if: ${{ github.event.inputs.push_gotrue == 'true' }}
-    needs: [gotrue_push]
+    needs: [tags, gotrue_push]
     steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -403,21 +441,15 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Create and push manifest for gotrue:version
         uses: Noelware/docker-manifest-action@0.4.3
         with:
-          inputs: appflowyinc/gotrue:${{ env.GIT_TAG }}
-          images: appflowyinc/gotrue:${{ env.GIT_TAG }}-amd64${{ github.event.inputs.build_arm64 == 'true' && format(',appflowyinc/gotrue:{0}-arm64v8', env.GIT_TAG) || '' }}
+          inputs: appflowyinc/gotrue:${{ needs.tags.outputs.version }}
+          images: appflowyinc/gotrue:${{ needs.tags.outputs.amd64 }}${{ github.event.inputs.build_arm64 == 'true' && format(',appflowyinc/gotrue:{0}', needs.tags.outputs.arm64v8) || '' }}
           push: true
 
       - name: Create and push manifest for gotrue:latest
-        if: ${{ github.event.inputs.tag_latest == 'true' }}
+        if: ${{ needs.tags.outputs.publish_latest == 'true' }}
         uses: Noelware/docker-manifest-action@0.4.3
         with:
           inputs: appflowyinc/gotrue:${{ env.LATEST_TAG }}
@@ -429,8 +461,10 @@ jobs:
         run: docker logout
 
   appflowy_cloud_image:
+    needs: tags
     runs-on: ${{ matrix.job.os }}
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud
     strategy:
       fail-fast: true
@@ -452,31 +486,24 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: registry.hub.docker.com/${{ env.IMAGE_NAME }}
 
-      - name: Build ${{ matrix.job.name }}:${{ env.GIT_TAG }} 
+      - name: Build ${{ matrix.job.name }}:${{ needs.tags.outputs.version }}
         run: |
           echo "::group::build-appflowy-cloud-${{ matrix.job.name }}"
           docker buildx build \
             --platform ${{ matrix.job.docker_platform }} \
             -f ./Dockerfile \
-            -t ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} \
-            -t ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} \
+            -t ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} \
             --cache-from type=gha,scope=appflowy_cloud-${{ matrix.job.name }} \
             --cache-to type=gha,mode=max,scope=appflowy_cloud-${{ matrix.job.name }} \
             --build-arg PROFILE=release \
             --build-arg FEATURES=${{ env.CI_APPFLOWY_CLOUD_FEATURES }} \
-            --build-arg APP_VERSION=${{ env.GIT_TAG }} \
+            --build-arg APP_VERSION=${{ needs.tags.outputs.version }} \
             --load \
             --quiet \
             .
@@ -485,8 +512,7 @@ jobs:
       - name: Save AppFlowy Cloud image locally
         run: |
           mkdir -p /tmp/docker-images
-          docker save ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_cloud_${{ matrix.job.name }}.tar.gz
-          docker save ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_cloud_latest_${{ matrix.job.name }}.tar.gz
+          docker save ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} | gzip > /tmp/docker-images/appflowy_cloud_${{ matrix.job.name }}.tar.gz
 
       - name: Upload AppFlowy Cloud image as artifact
         uses: actions/upload-artifact@v4
@@ -524,8 +550,9 @@ jobs:
   appflowy_cloud_test:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.wait_for_all_builds.result == 'success' && github.event.inputs.push_appflowy_cloud == 'true' }}
-    needs: [wait_for_all_builds]
+    needs: [tags, wait_for_all_builds]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs.amd64 }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud
     steps:
       - name: Check out the repository
@@ -535,12 +562,6 @@ jobs:
           token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           ref: ${{ github.event.inputs.appflowy_cloud_branch }}
           fetch-depth: 1
-
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -559,7 +580,6 @@ jobs:
         if: ${{ github.event.inputs.push_gotrue == 'true' }}
         run: |
           docker load < /tmp/docker-images/gotrue_amd64.tar.gz
-          docker load < /tmp/docker-images/gotrue_latest_amd64.tar.gz
 
       - name: Pull GoTrue fallback image
         if: ${{ github.event.inputs.push_gotrue != 'true' }}
@@ -588,47 +608,40 @@ jobs:
         run: |
           # Load all locally built application images.
           docker load < /tmp/docker-images/appflowy_cloud_amd64.tar.gz
-          docker load < /tmp/docker-images/appflowy_cloud_latest_amd64.tar.gz
           docker load < /tmp/docker-images/appflowy_worker_amd64.tar.gz
-          docker load < /tmp/docker-images/appflowy_worker_latest_amd64.tar.gz
           if [[ -f /tmp/docker-images/appflowy_ai_amd64.tar.gz ]]; then
             docker load < /tmp/docker-images/appflowy_ai_amd64.tar.gz
-            docker load < /tmp/docker-images/appflowy_ai_latest_amd64.tar.gz
           fi
 
       - name: Retag GoTrue image
         if: ${{ github.event.inputs.push_gotrue == 'true' }}
         run: |
-          docker tag appflowyinc/gotrue:${{ env.GIT_TAG }}-amd64 appflowyinc/gotrue:${{ env.GIT_TAG }}
-          docker tag appflowyinc/gotrue:${{ env.LATEST_TAG }}-amd64 appflowyinc/gotrue:${{ env.LATEST_TAG }}
+          docker tag appflowyinc/gotrue:${{ env.ARCH_TAG }} appflowyinc/gotrue_premium:${{ env.ARCH_TAG }}
 
       - name: Run Docker Compose for testing
         run: |
           # Set environment variables for docker-compose to use locally built images
-          export APPFLOWY_CLOUD_VERSION=${{ env.GIT_TAG }}-amd64
-          export APPFLOWY_WORKER_VERSION=${{ env.GIT_TAG }}-amd64
+          export APPFLOWY_CLOUD_VERSION=${{ env.ARCH_TAG }}
+          export APPFLOWY_WORKER_VERSION=${{ env.ARCH_TAG }}
           if [[ "${{ github.event.inputs.push_appflowy_ai }}" == "true" ]]; then
-            export APPFLOWY_AI_VERSION=${{ env.GIT_TAG }}-amd64
+            export APPFLOWY_AI_VERSION=${{ env.ARCH_TAG }}
           else
             # The AI image was not built in this run; Compose pulls the published image.
             export APPFLOWY_AI_VERSION=latest-amd64
           fi
           export APPFLOWY_ADMIN_FRONTEND_VERSION=latest-amd64
-          export GOTRUE_VERSION=${{ env.LATEST_TAG }}
+          export GOTRUE_VERSION=${{ inputs.push_gotrue && env.ARCH_TAG || env.LATEST_TAG }}
           
           # Retag all locally built images to match docker-compose-ci.yml image names
           # Tag AppFlowy Cloud
-          docker tag ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_cloud_premium:${{ env.GIT_TAG }}-amd64
-          docker tag ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_cloud_premium:${{ env.LATEST_TAG }}-amd64
+          docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} appflowyinc/appflowy_cloud_premium:${{ env.ARCH_TAG }}
           
           # Tag AppFlowy Worker
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_worker_premium:${{ env.GIT_TAG }}-amd64
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_worker_premium:${{ env.LATEST_TAG }}-amd64
+          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.ARCH_TAG }} appflowyinc/appflowy_worker_premium:${{ env.ARCH_TAG }}
           
           # Tag AppFlowy AI when this run built it
           if [[ "${{ github.event.inputs.push_appflowy_ai }}" == "true" ]]; then
-            docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_ai_premium:${{ env.GIT_TAG }}-amd64
-            docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_ai_premium:${{ env.LATEST_TAG }}-amd64
+            docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.ARCH_TAG }} appflowyinc/appflowy_ai_premium:${{ env.ARCH_TAG }}
           fi
           
           cp deploy.env .env
@@ -678,20 +691,15 @@ jobs:
   appflowy_cloud_push:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.appflowy_cloud_test.result == 'success' && github.event.inputs.push_appflowy_cloud == 'true' }}
-    needs: [appflowy_cloud_test]
+    needs: [tags, appflowy_cloud_test]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud
     strategy:
       fail-fast: true
       matrix:
         job: ${{ fromJson(github.event.inputs.build_arm64 == 'true' && '[{"name":"amd64"},{"name":"arm64v8"}]' || '[{"name":"amd64"}]') }}
     steps:
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Download AppFlowy Cloud image
         uses: actions/download-artifact@v4
         with:
@@ -707,11 +715,11 @@ jobs:
       - name: Load and Push AppFlowy Cloud
         run: |
           docker load < /tmp/docker-images/appflowy_cloud_${{ matrix.job.name }}.tar.gz
-          docker load < /tmp/docker-images/appflowy_cloud_latest_${{ matrix.job.name }}.tar.gz || true
-          if [[ "${{ github.event.inputs.tag_latest }}" == "true" ]]; then
+          if [[ "${{ needs.tags.outputs.publish_latest }}" == "true" ]]; then
+            docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
             docker push ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
           fi
-          docker push ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+          docker push ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
 
       - name: Logout from Docker Hub
         if: always()
@@ -720,7 +728,7 @@ jobs:
   appflowy_cloud_manifest:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.appflowy_cloud_push.result == 'success' && github.event.inputs.push_appflowy_cloud == 'true' }}
-    needs: [appflowy_cloud_push]
+    needs: [tags, appflowy_cloud_push]
     steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -728,21 +736,15 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Create and push manifest for appflowy_cloud:version
         uses: Noelware/docker-manifest-action@0.4.3
         with:
-          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.GIT_TAG }}
-          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.GIT_TAG }}-amd64${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_cloud:{1}-arm64v8', secrets.DOCKER_HUB_USERNAME, env.GIT_TAG) || '' }}
+          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ needs.tags.outputs.version }}
+          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ needs.tags.outputs.amd64 }}${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_cloud:{1}', secrets.DOCKER_HUB_USERNAME, needs.tags.outputs.arm64v8) || '' }}
           push: true
 
       - name: Create and push manifest for appflowy_cloud:latest
-        if: ${{ github.event.inputs.tag_latest == 'true' }}
+        if: ${{ needs.tags.outputs.publish_latest == 'true' }}
         uses: Noelware/docker-manifest-action@0.4.3
         with:
           inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.LATEST_TAG }}
@@ -754,9 +756,11 @@ jobs:
         run: docker logout
 
   appflowy_ai_image:
+    needs: tags
     runs-on: ${{ matrix.job.os }}
     if: ${{ github.event.inputs.push_appflowy_ai == 'true' }}
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai
     strategy:
       fail-fast: true
@@ -778,31 +782,24 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: registry.hub.docker.com/${{ env.IMAGE_NAME }}
 
-      - name: Build ${{ matrix.job.name }}:${{ env.GIT_TAG }}
+      - name: Build ${{ matrix.job.name }}:${{ needs.tags.outputs.version }}
         run: |
           echo "::group::build-appflowy-ai-${{ matrix.job.name }}"
           docker buildx build \
             --platform ${{ matrix.job.docker_platform }} \
             -f ./services/appflowy-ai/Dockerfile \
-            -t ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} \
-            -t ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} \
+            -t ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} \
             --cache-from type=gha,scope=appflowy_ai-${{ matrix.job.name }} \
             --cache-to type=gha,mode=max,scope=appflowy_ai-${{ matrix.job.name }} \
             --build-arg PROFILE=release \
             --build-arg FEATURES=${{ env.CI_APPFLOWY_CLOUD_FEATURES }} \
-            --build-arg APP_VERSION=${{ env.GIT_TAG }} \
+            --build-arg APP_VERSION=${{ needs.tags.outputs.version }} \
             --load \
             --quiet \
             .
@@ -811,8 +808,7 @@ jobs:
       - name: Save AppFlowy AI image locally
         run: |
           mkdir -p /tmp/docker-images
-          docker save ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_ai_${{ matrix.job.name }}.tar.gz
-          docker save ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_ai_latest_${{ matrix.job.name }}.tar.gz
+          docker save ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} | gzip > /tmp/docker-images/appflowy_ai_${{ matrix.job.name }}.tar.gz
 
       - name: Upload AppFlowy AI image as artifact
         uses: actions/upload-artifact@v4
@@ -824,8 +820,9 @@ jobs:
   appflowy_ai_test:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.wait_for_all_builds.result == 'success' && github.event.inputs.push_appflowy_ai == 'true' }}
-    needs: [wait_for_all_builds]
+    needs: [tags, wait_for_all_builds]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs.amd64 }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai
     steps:
       - name: Check out the repository
@@ -835,12 +832,6 @@ jobs:
           token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           ref: ${{ github.event.inputs.appflowy_cloud_branch }}
           fetch-depth: 1
-
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -859,7 +850,6 @@ jobs:
         if: ${{ github.event.inputs.push_gotrue == 'true' }}
         run: |
           docker load < /tmp/docker-images/gotrue_amd64.tar.gz
-          docker load < /tmp/docker-images/gotrue_latest_amd64.tar.gz
 
       - name: Pull GoTrue fallback image
         if: ${{ github.event.inputs.push_gotrue != 'true' }}
@@ -888,46 +878,39 @@ jobs:
         run: |
           # Load all locally built application images.
           docker load < /tmp/docker-images/appflowy_cloud_amd64.tar.gz
-          docker load < /tmp/docker-images/appflowy_cloud_latest_amd64.tar.gz
           docker load < /tmp/docker-images/appflowy_worker_amd64.tar.gz
-          docker load < /tmp/docker-images/appflowy_worker_latest_amd64.tar.gz
           if [[ -f /tmp/docker-images/appflowy_ai_amd64.tar.gz ]]; then
             docker load < /tmp/docker-images/appflowy_ai_amd64.tar.gz
-            docker load < /tmp/docker-images/appflowy_ai_latest_amd64.tar.gz
           fi
 
       - name: Retag GoTrue image
         if: ${{ github.event.inputs.push_gotrue == 'true' }}
         run: |
-          docker tag appflowyinc/gotrue:${{ env.GIT_TAG }}-amd64 appflowyinc/gotrue:${{ env.GIT_TAG }}
-          docker tag appflowyinc/gotrue:${{ env.LATEST_TAG }}-amd64 appflowyinc/gotrue:${{ env.LATEST_TAG }}
+          docker tag appflowyinc/gotrue:${{ env.ARCH_TAG }} appflowyinc/gotrue_premium:${{ env.ARCH_TAG }}
 
       - name: Run Docker Compose for testing
         run: |
           # Set environment variables for docker-compose to use locally built images
-          export APPFLOWY_CLOUD_VERSION=${{ env.GIT_TAG }}-amd64
-          export APPFLOWY_WORKER_VERSION=${{ env.GIT_TAG }}-amd64
+          export APPFLOWY_CLOUD_VERSION=${{ env.ARCH_TAG }}
+          export APPFLOWY_WORKER_VERSION=${{ env.ARCH_TAG }}
           if [[ "${{ github.event.inputs.push_appflowy_ai }}" == "true" ]]; then
-            export APPFLOWY_AI_VERSION=${{ env.GIT_TAG }}-amd64
+            export APPFLOWY_AI_VERSION=${{ env.ARCH_TAG }}
           else
             # The AI image was not built in this run; Compose pulls the published image.
             export APPFLOWY_AI_VERSION=latest-amd64
           fi
           export APPFLOWY_ADMIN_FRONTEND_VERSION=latest-amd64
-          export GOTRUE_VERSION=${{ env.LATEST_TAG }}
+          export GOTRUE_VERSION=${{ inputs.push_gotrue && env.ARCH_TAG || env.LATEST_TAG }}
           
           # Retag all locally built images to match docker-compose-ci.yml image names
           # Tag AppFlowy Cloud
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_cloud_premium:${{ env.GIT_TAG }}-amd64
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_cloud_premium:${{ env.LATEST_TAG }}-amd64
+          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_cloud:${{ env.ARCH_TAG }} appflowyinc/appflowy_cloud_premium:${{ env.ARCH_TAG }}
           
           # Tag AppFlowy Worker
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_worker_premium:${{ env.GIT_TAG }}-amd64
-          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_worker_premium:${{ env.LATEST_TAG }}-amd64
+          docker tag ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.ARCH_TAG }} appflowyinc/appflowy_worker_premium:${{ env.ARCH_TAG }}
           
           # Tag AppFlowy AI
-          docker tag ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-amd64 appflowyinc/appflowy_ai_premium:${{ env.GIT_TAG }}-amd64
-          docker tag ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-amd64 appflowyinc/appflowy_ai_premium:${{ env.LATEST_TAG }}-amd64
+          docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} appflowyinc/appflowy_ai_premium:${{ env.ARCH_TAG }}
           
           cp deploy.env .env
           sed -i 's|GOTRUE_SMTP_ADMIN_EMAIL=.*|GOTRUE_SMTP_ADMIN_EMAIL=${{ secrets.CI_GOTRUE_SMTP_ADMIN_EMAIL }}|' .env
@@ -997,20 +980,15 @@ jobs:
   appflowy_ai_push:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.appflowy_ai_test.result == 'success' && github.event.inputs.push_appflowy_ai == 'true' }}
-    needs: [appflowy_ai_test]
+    needs: [tags, appflowy_ai_test]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai
     strategy:
       fail-fast: true
       matrix:
         job: ${{ fromJson(github.event.inputs.build_arm64 == 'true' && '[{"name":"amd64"},{"name":"arm64v8"}]' || '[{"name":"amd64"}]') }}
     steps:
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Download AppFlowy AI image
         uses: actions/download-artifact@v4
         with:
@@ -1026,11 +1004,11 @@ jobs:
       - name: Load and Push AppFlowy AI
         run: |
           docker load < /tmp/docker-images/appflowy_ai_${{ matrix.job.name }}.tar.gz
-          docker load < /tmp/docker-images/appflowy_ai_latest_${{ matrix.job.name }}.tar.gz || true
-          if [[ "${{ github.event.inputs.tag_latest }}" == "true" ]]; then
+          if [[ "${{ needs.tags.outputs.publish_latest }}" == "true" ]]; then
+            docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
             docker push ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
           fi
-          docker push ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+          docker push ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
 
       - name: Logout from Docker Hub
         if: always()
@@ -1039,7 +1017,7 @@ jobs:
   appflowy_ai_manifest:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.appflowy_ai_push.result == 'success' && github.event.inputs.push_appflowy_ai == 'true' }}
-    needs: [appflowy_ai_push]
+    needs: [tags, appflowy_ai_push]
     steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -1047,21 +1025,15 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Create and push manifest for appflowy_ai:version
         uses: Noelware/docker-manifest-action@0.4.3
         with:
-          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.GIT_TAG }}
-          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.GIT_TAG }}-amd64${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_ai:{1}-arm64v8', secrets.DOCKER_HUB_USERNAME, env.GIT_TAG) || '' }}
+          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ needs.tags.outputs.version }}
+          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ needs.tags.outputs.amd64 }}${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_ai:{1}', secrets.DOCKER_HUB_USERNAME, needs.tags.outputs.arm64v8) || '' }}
           push: true
 
       - name: Create and push manifest for appflowy_ai:latest
-        if: ${{ github.event.inputs.tag_latest == 'true' }}
+        if: ${{ needs.tags.outputs.publish_latest == 'true' }}
         uses: Noelware/docker-manifest-action@0.4.3
         with:
           inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_ai:${{ env.LATEST_TAG }}
@@ -1073,8 +1045,10 @@ jobs:
         run: docker logout
 
   appflowy_worker_image:
+    needs: tags
     runs-on: ${{ matrix.job.os }}
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker
     strategy:
       fail-fast: true
@@ -1096,19 +1070,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: registry.hub.docker.com/${{ env.IMAGE_NAME }}
 
-      - name: Build and save ${{ matrix.job.name }}:${{ env.GIT_TAG }}
+      - name: Build and save ${{ matrix.job.name }}:${{ needs.tags.outputs.version }}
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -1119,20 +1087,18 @@ jobs:
           cache-from: type=gha,scope=appflowy_worker-${{ matrix.job.name }}
           cache-to: type=gha,mode=max,scope=appflowy_worker-${{ matrix.job.name }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
-            ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+            ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           build-args: |
             PROFILE=release
             FEATURES=${{ env.CI_APPFLOWY_CLOUD_FEATURES }}
-            APP_VERSION=${{ env.GIT_TAG }}
+            APP_VERSION=${{ needs.tags.outputs.version }}
 
       - name: Save AppFlowy Worker image locally
         run: |
           mkdir -p /tmp/docker-images
-          docker save ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_worker_${{ matrix.job.name }}.tar.gz
-          docker save ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_worker_latest_${{ matrix.job.name }}.tar.gz
+          docker save ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} | gzip > /tmp/docker-images/appflowy_worker_${{ matrix.job.name }}.tar.gz
 
       - name: Upload AppFlowy Worker image as artifact
         uses: actions/upload-artifact@v4
@@ -1146,9 +1112,11 @@ jobs:
         run: docker logout
 
   appflowy_search_image:
+    needs: tags
     runs-on: ${{ matrix.job.os }}
     if: ${{ github.event.inputs.push_appflowy_search == 'true' }}
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search
     strategy:
       fail-fast: true
@@ -1170,19 +1138,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: registry.hub.docker.com/${{ env.IMAGE_NAME }}
 
-      - name: Build and save ${{ matrix.job.name }}:${{ env.GIT_TAG }}
+      - name: Build and save ${{ matrix.job.name }}:${{ needs.tags.outputs.version }}
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -1193,20 +1155,18 @@ jobs:
           cache-from: type=gha,scope=appflowy_search-${{ matrix.job.name }}
           cache-to: type=gha,mode=max,scope=appflowy_search-${{ matrix.job.name }}
           tags: |
-            ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
-            ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+            ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           build-args: |
             PROFILE=release
             FEATURES=${{ env.CI_APPFLOWY_CLOUD_FEATURES }}
-            APP_VERSION=${{ env.GIT_TAG }}
+            APP_VERSION=${{ needs.tags.outputs.version }}
 
       - name: Save AppFlowy Search image locally
         run: |
           mkdir -p /tmp/docker-images
-          docker save ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_search_${{ matrix.job.name }}.tar.gz
-          docker save ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }} | gzip > /tmp/docker-images/appflowy_search_latest_${{ matrix.job.name }}.tar.gz
+          docker save ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} | gzip > /tmp/docker-images/appflowy_search_${{ matrix.job.name }}.tar.gz
 
       - name: Upload AppFlowy Search image as artifact
         uses: actions/upload-artifact@v4
@@ -1222,20 +1182,15 @@ jobs:
   appflowy_worker_push:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.wait_for_all_builds.result == 'success' && github.event.inputs.push_appflowy_cloud == 'true' }}
-    needs: [wait_for_all_builds]
+    needs: [tags, wait_for_all_builds]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker
     strategy:
       fail-fast: true
       matrix:
         job: ${{ fromJson(github.event.inputs.build_arm64 == 'true' && '[{"name":"amd64"},{"name":"arm64v8"}]' || '[{"name":"amd64"}]') }}
     steps:
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Download AppFlowy Worker image
         uses: actions/download-artifact@v4
         with:
@@ -1251,11 +1206,11 @@ jobs:
       - name: Load and Push AppFlowy Worker
         run: |
           docker load < /tmp/docker-images/appflowy_worker_${{ matrix.job.name }}.tar.gz
-          docker load < /tmp/docker-images/appflowy_worker_latest_${{ matrix.job.name }}.tar.gz || true
-          if [[ "${{ github.event.inputs.tag_latest }}" == "true" ]]; then
+          if [[ "${{ needs.tags.outputs.publish_latest }}" == "true" ]]; then
+            docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
             docker push ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
           fi
-          docker push ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+          docker push ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
 
       - name: Logout from Docker Hub
         if: always()
@@ -1264,7 +1219,7 @@ jobs:
   appflowy_worker_manifest:
     runs-on: ubuntu-22.04
     if: ${{ !cancelled() && needs.appflowy_worker_push.result == 'success' && github.event.inputs.push_appflowy_cloud == 'true' }}
-    needs: [ appflowy_worker_push ]
+    needs: [tags, appflowy_worker_push]
     steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -1272,21 +1227,15 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Create and push manifest for appflowy_worker:version
         uses: Noelware/docker-manifest-action@0.4.3
         with:
-          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.GIT_TAG }}
-          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.GIT_TAG }}-amd64${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_worker:{1}-arm64v8', secrets.DOCKER_HUB_USERNAME, env.GIT_TAG) || '' }}
+          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ needs.tags.outputs.version }}
+          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ needs.tags.outputs.amd64 }}${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_worker:{1}', secrets.DOCKER_HUB_USERNAME, needs.tags.outputs.arm64v8) || '' }}
           push: true
 
       - name: Create and push manifest for appflowy_worker:latest
-        if: ${{ github.event.inputs.tag_latest == 'true' }}
+        if: ${{ needs.tags.outputs.publish_latest == 'true' }}
         uses: Noelware/docker-manifest-action@0.4.3
         with:
           inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_worker:${{ env.LATEST_TAG }}
@@ -1300,20 +1249,15 @@ jobs:
   appflowy_search_push:
     runs-on: ubuntu-22.04
     if: ${{ github.event.inputs.push_appflowy_search == 'true' }}
-    needs: [appflowy_search_image]
+    needs: [tags, appflowy_search_image]
     env:
+      ARCH_TAG: ${{ needs.tags.outputs[matrix.job.name] }}
       IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search
     strategy:
       fail-fast: true
       matrix:
         job: ${{ fromJson(github.event.inputs.build_arm64 == 'true' && '[{"name":"amd64"},{"name":"arm64v8"}]' || '[{"name":"amd64"}]') }}
     steps:
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Download AppFlowy Search image
         uses: actions/download-artifact@v4
         with:
@@ -1329,11 +1273,11 @@ jobs:
       - name: Load and Push AppFlowy Search
         run: |
           docker load < /tmp/docker-images/appflowy_search_${{ matrix.job.name }}.tar.gz
-          docker load < /tmp/docker-images/appflowy_search_latest_${{ matrix.job.name }}.tar.gz || true
-          if [[ "${{ github.event.inputs.tag_latest }}" == "true" ]]; then
+          if [[ "${{ needs.tags.outputs.publish_latest }}" == "true" ]]; then
+            docker tag ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }} ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
             docker push ${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}-${{ matrix.job.name }}
           fi
-          docker push ${{ env.IMAGE_NAME }}:${{ env.GIT_TAG }}-${{ matrix.job.name }}
+          docker push ${{ env.IMAGE_NAME }}:${{ env.ARCH_TAG }}
 
       - name: Logout from Docker Hub
         if: always()
@@ -1342,7 +1286,7 @@ jobs:
   appflowy_search_manifest:
     runs-on: ubuntu-22.04
     if: ${{ github.event.inputs.push_appflowy_search == 'true' }}
-    needs: [ appflowy_search_push ]
+    needs: [tags, appflowy_search_push]
     steps:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -1350,21 +1294,15 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
-      - name: Get git tag
-        id: vars
-        run: |
-          T="${{ github.event.inputs.custom_tag }}"
-          echo "GIT_TAG=$T" >> $GITHUB_ENV
-
       - name: Create and push manifest for appflowy_search:version
         uses: Noelware/docker-manifest-action@0.4.3
         with:
-          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search:${{ env.GIT_TAG }}
-          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search:${{ env.GIT_TAG }}-amd64${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_search:{1}-arm64v8', secrets.DOCKER_HUB_USERNAME, env.GIT_TAG) || '' }}
+          inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search:${{ needs.tags.outputs.version }}
+          images: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search:${{ needs.tags.outputs.amd64 }}${{ github.event.inputs.build_arm64 == 'true' && format(',{0}/appflowy_search:{1}', secrets.DOCKER_HUB_USERNAME, needs.tags.outputs.arm64v8) || '' }}
           push: true
 
       - name: Create and push manifest for appflowy_search:latest
-        if: ${{ github.event.inputs.tag_latest == 'true' }}
+        if: ${{ needs.tags.outputs.publish_latest == 'true' }}
         uses: Noelware/docker-manifest-action@0.4.3
         with:
           inputs: ${{ secrets.DOCKER_HUB_USERNAME }}/appflowy_search:${{ env.LATEST_TAG }}
@@ -1379,12 +1317,12 @@ jobs:
   # and the manifest summary names it for the deployment repository's MCP review.
   appflowy_mcp_prepare:
     if: ${{ inputs.push_appflowy_mcp }}
+    needs: tags
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
-      version: ${{ steps.source.outputs.version }}
     steps:
       - name: Check out the selected MCP source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1395,21 +1333,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Resolve MCP source and validate version
+      - name: Resolve MCP source
         id: source
-        env:
-          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
-          if [[ ! "$CUSTOM_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ || ${#CUSTOM_TAG} -gt 120 ]]; then
-            echo '::error::MCP version must be a valid Docker tag with room for the architecture suffix'
-            exit 1
-          fi
-          printf 'sha=%s\nversion=%s\n' "$(git rev-parse --verify HEAD)" "$CUSTOM_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
 
   appflowy_mcp_image:
     name: Build MCP (${{ matrix.platform.arch }})
     if: ${{ inputs.push_appflowy_mcp }}
-    needs: appflowy_mcp_prepare
+    needs: [tags, appflowy_mcp_prepare]
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 120
     permissions:
@@ -1462,16 +1394,16 @@ jobs:
           file: services/appflowy-mcp/Dockerfile
           platforms: ${{ steps.platform.outputs.value }}
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ needs.appflowy_mcp_prepare.outputs.version }}-${{ matrix.platform.arch }}
+          tags: ${{ env.IMAGE_NAME }}:${{ needs.tags.outputs[matrix.platform.arch] }}
           # The feature selects the self-hosted policy at compile time, as for Cloud, Worker and Search.
           build-args: |
             FEATURES=${{ env.CI_APPFLOWY_CLOUD_FEATURES }}
-            APP_VERSION=${{ needs.appflowy_mcp_prepare.outputs.version }}
+            APP_VERSION=${{ needs.tags.outputs.version }}
             CARGO_BUILD_JOBS=2
           labels: |
             org.opencontainers.image.source=https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium
             org.opencontainers.image.revision=${{ needs.appflowy_mcp_prepare.outputs.source_sha }}
-            org.opencontainers.image.version=${{ needs.appflowy_mcp_prepare.outputs.version }}
+            org.opencontainers.image.version=${{ needs.tags.outputs.version }}
           provenance: false
           pull: true
 
@@ -1512,13 +1444,13 @@ jobs:
   appflowy_mcp_manifest:
     name: Publish MCP manifest
     if: ${{ inputs.push_appflowy_mcp }}
-    needs: [appflowy_mcp_prepare, appflowy_mcp_image]
+    needs: [tags, appflowy_mcp_prepare, appflowy_mcp_image]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     env:
       IMAGE_NAME: appflowyinc/appflowy_mcp
-      IMAGE_TAG: ${{ needs.appflowy_mcp_prepare.outputs.version }}
+      IMAGE_TAG: ${{ needs.tags.outputs.version }}
       SOURCE_SHA: ${{ needs.appflowy_mcp_prepare.outputs.source_sha }}
     steps:
       - name: Download verified MCP digests from this run
@@ -1540,7 +1472,8 @@ jobs:
       - name: Publish the MCP version and optional latest manifest
         env:
           BUILD_ARM64: ${{ inputs.build_arm64 }}
-          TAG_LATEST: ${{ inputs.tag_latest }}
+          TAG_LATEST: ${{ needs.tags.outputs.publish_latest }}
+          TAG_SUFFIX: ${{ needs.tags.outputs.suffix }}
         run: |
           architectures=(amd64)
           if [[ "$BUILD_ARM64" == true ]]; then architectures+=(arm64v8); fi
@@ -1564,7 +1497,7 @@ jobs:
             printf -- '- Source commit: %s\n' "$SOURCE_SHA"
             printf -- '- Cargo features: %s\n' "$CI_APPFLOWY_CLOUD_FEATURES"
             for arch in "${architectures[@]}"; do
-              printf -- '- %s:%s-%s\n' "$IMAGE_NAME" "$IMAGE_TAG" "$arch"
+              printf -- '- %s:%s-%s%s\n' "$IMAGE_NAME" "${IMAGE_TAG%"$TAG_SUFFIX"}" "$arch" "$TAG_SUFFIX"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1576,12 +1509,12 @@ jobs:
   # Cloud because both must derive their shared credential the same way.
   appflowy_log_collector_prepare:
     if: ${{ inputs.push_appflowy_log_collector }}
+    needs: tags
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
-      version: ${{ steps.source.outputs.version }}
     steps:
       - name: Check out the selected log collector source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1592,21 +1525,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Resolve log collector source and validate version
+      - name: Resolve log collector source
         id: source
-        env:
-          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
-          if [[ ! "$CUSTOM_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ || ${#CUSTOM_TAG} -gt 120 ]]; then
-            echo '::error::Log collector version must be a valid Docker tag with room for the architecture suffix'
-            exit 1
-          fi
-          printf 'sha=%s\nversion=%s\n' "$(git rev-parse --verify HEAD)" "$CUSTOM_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
 
   appflowy_log_collector_image:
     name: Build log collector (${{ matrix.platform.arch }})
     if: ${{ inputs.push_appflowy_log_collector }}
-    needs: appflowy_log_collector_prepare
+    needs: [tags, appflowy_log_collector_prepare]
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 60
     permissions:
@@ -1659,15 +1586,15 @@ jobs:
           file: services/appflowy-log-collector/Dockerfile
           platforms: ${{ steps.platform.outputs.value }}
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ needs.appflowy_log_collector_prepare.outputs.version }}-${{ matrix.platform.arch }}
+          tags: ${{ env.IMAGE_NAME }}:${{ needs.tags.outputs[matrix.platform.arch] }}
           # The collector has no Cargo features: it is the same program in every deployment.
           build-args: |
-            APP_VERSION=${{ needs.appflowy_log_collector_prepare.outputs.version }}
+            APP_VERSION=${{ needs.tags.outputs.version }}
             CARGO_BUILD_JOBS=2
           labels: |
             org.opencontainers.image.source=https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium
             org.opencontainers.image.revision=${{ needs.appflowy_log_collector_prepare.outputs.source_sha }}
-            org.opencontainers.image.version=${{ needs.appflowy_log_collector_prepare.outputs.version }}
+            org.opencontainers.image.version=${{ needs.tags.outputs.version }}
           provenance: false
           pull: true
 
@@ -1716,13 +1643,13 @@ jobs:
   appflowy_log_collector_manifest:
     name: Publish log collector manifest
     if: ${{ inputs.push_appflowy_log_collector }}
-    needs: [appflowy_log_collector_prepare, appflowy_log_collector_image]
+    needs: [tags, appflowy_log_collector_prepare, appflowy_log_collector_image]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     env:
       IMAGE_NAME: appflowyinc/appflowy_log_collector
-      IMAGE_TAG: ${{ needs.appflowy_log_collector_prepare.outputs.version }}
+      IMAGE_TAG: ${{ needs.tags.outputs.version }}
       SOURCE_SHA: ${{ needs.appflowy_log_collector_prepare.outputs.source_sha }}
     steps:
       - name: Download verified log collector digests from this run
@@ -1744,7 +1671,8 @@ jobs:
       - name: Publish the log collector version and optional latest manifest
         env:
           BUILD_ARM64: ${{ inputs.build_arm64 }}
-          TAG_LATEST: ${{ inputs.tag_latest }}
+          TAG_LATEST: ${{ needs.tags.outputs.publish_latest }}
+          TAG_SUFFIX: ${{ needs.tags.outputs.suffix }}
         run: |
           architectures=(amd64)
           if [[ "$BUILD_ARM64" == true ]]; then architectures+=(arm64v8); fi
@@ -1767,7 +1695,7 @@ jobs:
             printf '### Published %s:%s\n\n' "$IMAGE_NAME" "$IMAGE_TAG"
             printf -- '- Source commit: %s\n' "$SOURCE_SHA"
             for arch in "${architectures[@]}"; do
-              printf -- '- %s:%s-%s\n' "$IMAGE_NAME" "$IMAGE_TAG" "$arch"
+              printf -- '- %s:%s-%s%s\n' "$IMAGE_NAME" "${IMAGE_TAG%"$TAG_SUFFIX"}" "$arch" "$TAG_SUFFIX"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1777,8 +1705,8 @@ jobs:
 
   notify_selfhost:
     name: Notify self-hosted deployment of published images
-    if: ${{ !cancelled() && github.repository == 'AppFlowy-IO/AppFlowy-Docker-CI' && !endsWith(inputs.custom_tag, '_test') }}
-    needs: [gotrue_manifest, appflowy_cloud_manifest, appflowy_ai_manifest, appflowy_worker_manifest, appflowy_search_manifest, appflowy_mcp_manifest, appflowy_log_collector_manifest, appflowy_backup_manifest]
+    if: ${{ !cancelled() && github.repository == 'AppFlowy-IO/AppFlowy-Docker-CI' && needs.tags.result == 'success' && !inputs.test_build && !endsWith(inputs.custom_tag, '_test') }}
+    needs: [tags, gotrue_manifest, appflowy_cloud_manifest, appflowy_ai_manifest, appflowy_worker_manifest, appflowy_search_manifest, appflowy_mcp_manifest, appflowy_log_collector_manifest, appflowy_backup_manifest]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -1786,7 +1714,7 @@ jobs:
       - name: Request an image-pin update after every selected manifest succeeds
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          IMAGE_TAG: ${{ inputs.custom_tag }}
+          IMAGE_TAG: ${{ needs.tags.outputs.version }}
           PUBLISH_RESULTS: ${{ toJSON(needs) }}
           PUBLISH_GOTRUE: ${{ inputs.push_gotrue }}
           PUBLISH_CLOUD: ${{ inputs.push_appflowy_cloud }}
