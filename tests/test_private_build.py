@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -16,8 +17,9 @@ def jobs(name):
     return yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())["jobs"]
 
 
-def dispatch(case):
-    step = jobs("private_image_build")["release"]["steps"][-1]["run"]
+def dispatch(case, request='{"tag_name":"v1"}', target="AppFlowy-Admin"):
+    steps = jobs("private_image_build")["release"]["steps"]
+    step = next(step for step in steps if step.get("id") == "dispatch")["run"]
     script = step.split("<<'NODE'\n")[1].rsplit("\nNODE", 1)[0]
     # No credentials, network or wall-clock sleeps in the tests.
     script = script.replace("import { setTimeout as wait } from 'node:timers/promises';",
@@ -35,12 +37,20 @@ def dispatch(case):
       }
       if (url.endsWith('/cancel')) return {ok:true,status:202,json:async()=>({})};
       if (scenario === 'transient' && calls.length === 2) return {ok:false};
+      if (url.endsWith('/attempts/2/jobs?per_page=100')) {
+        if (scenario === 'no-jobs') throw new Error('private-response');
+        const job = {name:'publish', run_id:scenario === 'wrong-job' ? 999 : 123,
+                     conclusion:scenario === 'skipped' ? 'skipped' : 'success'};
+        const other = {name:'private-response', conclusion:'success'};
+        return respond({jobs:scenario === 'duplicate' ? [job, job] : [other, job]});
+      }
       if (scenario === 'cancel') {
         process.emit('SIGINT');
         await new Promise(() => {});
       }
       return respond({
         id: scenario === 'wrong' ? 999 : 123,
+        run_attempt: 2,
         head_branch:scenario === 'other-branch' ? 'other' : 'main',
         path:'.github/workflows/publish_self_host_images.yml', event:'workflow_dispatch',
         status:'completed', conclusion:scenario === 'failed' ? 'failure' : 'success',
@@ -48,11 +58,27 @@ def dispatch(case):
       });
     };
     """
-    return subprocess.run(
-        [shutil.which("node"), "--input-type=module", "-", case],
-        input=mock + script, text=True, capture_output=True,
-        env={"TARGET": "AppFlowy-Admin", "REQUEST": '{"tag_name":"v1"}', "ACTIONS_TOKEN": "fake"},
-    )
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "outputs"
+        env = {"TARGET": target, "REQUEST": request}
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module", "-", case],
+            input=mock + script, text=True, capture_output=True,
+            env=env | {"ACTIONS_TOKEN": "fake", "GITHUB_OUTPUT": str(output)},
+        )
+        if output.exists():
+            assert output.read_text() == "published=true\n"
+        summary = Path(tmp) / "summary"
+        report = steps[-1]["run"].split("<<'NODE'\n")[1].rsplit("\nNODE", 1)[0]
+        report_result = subprocess.run(
+            [shutil.which("node"), "--input-type=module", "-"],
+            input=report, text=True, capture_output=True, check=True,
+            env=env | {"GITHUB_STEP_SUMMARY": str(summary),
+                       "RESULT": "success" if result.returncode == 0 else "failure",
+                       "PUBLISHED": "true" if output.exists() else ""},
+        )
+        assert report_result.stdout.strip() == summary.read_text().strip()
+        return result, summary.read_text()
 
 
 class Dispatch(unittest.TestCase):
@@ -89,10 +115,10 @@ class Dispatch(unittest.TestCase):
 
     def test_dispatch_exact_run_and_fail_closed(self):
         for case in ["success", "transient", "ambiguous", "missing", "wrong", "other-branch",
-                     "cancel", "failed"]:
+                     "cancel", "failed", "skipped", "duplicate", "wrong-job", "no-jobs"]:
             with self.subTest(case=case):
-                result = dispatch(case)
-                self.assertNotIn("private-response", result.stdout + result.stderr)
+                result, summary = dispatch(case)
+                self.assertNotIn("private-response", result.stdout + result.stderr + summary)
                 self.assertEqual(result.returncode == 0, case in ("success", "transient"), result)
                 calls = json.loads(result.stdout.splitlines()[-1])
                 self.assertEqual(calls[0], ["workflows/publish_self_host_images.yml/dispatches",
@@ -105,6 +131,54 @@ class Dispatch(unittest.TestCase):
                     self.assertEqual(calls[1][:2], ["runs/123", "GET"])
                 if case == "cancel":
                     self.assertEqual(calls[-1][:2], ["runs/123/cancel", "POST"])
+                if result.returncode == 0:
+                    self.assertEqual(calls[-1][:2],
+                                     ["runs/123/attempts/2/jobs?per_page=100", "GET"])
+                    self.assertIn("| Admin Frontend (premium) | Pushed |", summary)
+                    self.assertNotIn("(public)", summary)
+                else:
+                    self.assertIn("unconfirmed", summary)
+                    self.assertNotIn("Pushed", summary)
+                    self.assertNotIn("0 images", summary)
+
+    def test_full_release_counts_images_once_per_variant(self):
+        flags = {name: True for name in (
+            "push_gotrue", "push_appflowy_cloud", "push_appflowy_ai", "push_appflowy_mcp",
+            "push_appflowy_search", "push_appflowy_log_collector", "push_appflowy_backup",
+            "tag_latest", "build_arm64",
+        )}
+        flags["custom_tag"] = "private-response\n::warning::injected"
+        result, summary = dispatch("success", json.dumps(flags), "AppFlowy-Cloud-Premium")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("private-response", summary)
+        self.assertIn("10 images pushed", summary)
+        self.assertIn("20 platform images", summary)
+        self.assertEqual(summary.count(" Pushed |"), 20)
+        for label in ("Cloud", "Worker", "AI", "Search", "MCP", "GoTrue", "Log collector",
+                      "Backup PG16", "Backup PG17", "Backup PG18"):
+            self.assertIn(f"| {label} | Pushed | Pushed |", summary)
+
+    def test_selected_published_images_exclude_local_test_dependencies(self):
+        for flags, labels in [
+            ({"push_appflowy_ai": True, "test_build": True}, ["AI"]),
+            ({"push_appflowy_cloud": True}, ["Cloud", "Worker"]),
+            ({"push_public": True}, ["Admin Frontend (premium)", "Admin Frontend (public)"]),
+        ]:
+            target = "AppFlowy-Admin" if "push_public" in flags else "AppFlowy-Cloud-Premium"
+            result, summary = dispatch("success", json.dumps(flags), target)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(summary.count(" Pushed |"), len(labels))
+            self.assertNotIn("ARM64", summary)
+            for label in labels:
+                self.assertIn(f"| {label} | Pushed |", summary)
+
+    def test_build_only_skips_publish_check_and_reports_zero(self):
+        result, summary = dispatch("success", '{"push_appflowy_search":true,"build_only":true}',
+                                   "AppFlowy-Cloud-Premium")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("/jobs", result.stdout)
+        self.assertIn("0 images pushed (build only)", summary)
+        self.assertIn("| Search | Built locally |", summary)
 
     def test_commercial_notification_uses_public_run_and_selected_images(self):
         for name, source, expected in [
