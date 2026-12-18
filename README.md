@@ -6,6 +6,21 @@ in these fields. Docker-CI dispatches one private run and reports its outcome. T
 release receiver continues to use the public run ID. Only successful release runs request
 deployment updates. Cloud test builds and tags ending in `_test` skip latest and those updates.
 
+## Read the public run summary
+
+Open **Summary** on the Docker-CI run to see the number of images pushed and a row for each
+image with its published platforms. A full Cloud release shows **10 images pushed** and
+**20 platform images** on AMD64 and ARM64. Cloud includes Worker. Backup has separate PG16,
+PG17 and PG18 images. Admin counts premium and public destinations separately. Local test
+dependencies and additional tags such as `latest` do not add images.
+
+The count uses the public selectors only after the exact private run and its `publish` job
+succeed. Each publisher requires every selected image and platform to succeed. Keep the job
+name stable in both private repositories. Docker-CI checks the job metadata for that run
+attempt and writes only a confirmation flag. Detailed test results stay in the private run.
+A failed or unverifiable publication has no confirmed count and can leave partial tags.
+Standalone Search in build-only mode reports zero pushes.
+
 ## Setup
 
 1. Install `.github/workflows/publish_self_host_images.yml` on `main` in both private

@@ -34,12 +34,14 @@ jobs:
           esac
 
       - name: Dispatch once and follow the exact run
+        id: dispatch
         env:
           ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}
           TARGET: ${{ inputs.repository }}
           REQUEST: ${{ inputs.request }}
         run: |
           exec node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
           import { setTimeout as wait } from 'node:timers/promises';
           const { TARGET, REQUEST, ACTIONS_TOKEN } = process.env;
           const url = 'https://api.github.com/repos/AppFlowy-IO/' + TARGET + '/actions/';
@@ -57,6 +59,24 @@ jobs:
             });
             if (!res.ok) throw new Error('API request failed');
             if (res.status !== 204) return res.json();
+          }
+
+          // A successful workflow can include skipped jobs. Only the publisher confirms
+          // that all selected manifests were written. Keep private job data out of outputs.
+          async function published(run) {
+            if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return false;
+            const path = 'runs/' + run.id + '/attempts/' + run.run_attempt + '/jobs?per_page=100';
+            for (let retry = 0; retry < 3; retry++) {
+              try {
+                const { jobs } = await api(path);
+                const publishers = jobs.filter(job => job.name === 'publish');
+                return publishers.length === 1 && publishers[0].run_id === run.id &&
+                  publishers[0].conclusion === 'success';
+              } catch {
+                if (retry < 2) await wait(2000);
+              }
+            }
+            return false;
           }
 
           let runId;
@@ -99,6 +119,12 @@ jobs:
               if (run.status !== 'completed') continue;
               finished = true;
               if (run.conclusion !== 'success') throw new Error();
+              if (JSON.parse(REQUEST).build_only === true) {
+                console.log('Private build succeeded. Publication was disabled.');
+                break;
+              }
+              if (!await published(run)) throw new Error();
+              appendFileSync(process.env.GITHUB_OUTPUT, 'published=true\n');
               console.log('Private image publication succeeded.');
               break;
             }
@@ -108,4 +134,58 @@ jobs:
             process.exitCode = 1;
             await cancel();
           }
+          NODE
+
+      - name: Show pushed images and platforms
+        if: ${{ !cancelled() && steps.dispatch.outcome != 'skipped' }}
+        env:
+          TARGET: ${{ inputs.repository }}
+          REQUEST: ${{ inputs.request }}
+          RESULT: ${{ steps.dispatch.outcome }}
+          PUBLISHED: ${{ steps.dispatch.outputs.published }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          const { TARGET, REQUEST, RESULT, PUBLISHED, GITHUB_STEP_SUMMARY } = process.env;
+          // Render only fixed labels selected by public inputs. Never echo arbitrary inputs.
+          const request = JSON.parse(REQUEST);
+          const images = [];
+          if (TARGET === 'AppFlowy-Admin') {
+            images.push('Admin Frontend (premium)');
+            if (request.push_public) images.push('Admin Frontend (public)');
+          } else {
+            if (request.push_appflowy_cloud) images.push('Cloud', 'Worker');
+            if (request.push_gotrue) images.push('GoTrue');
+            if (request.push_appflowy_ai) images.push('AI');
+            if (request.push_appflowy_search) images.push('Search');
+            if (request.push_appflowy_mcp) images.push('MCP');
+            if (request.push_appflowy_log_collector) images.push('Log collector');
+            if (request.push_appflowy_backup) {
+              images.push('Backup PG16', 'Backup PG17', 'Backup PG18');
+            }
+          }
+          const platforms = request.build_arm64 ? ['AMD64', 'ARM64'] : ['AMD64'];
+          let lines;
+          const pushed = PUBLISHED === 'true';
+          if (RESULT !== 'success' || (!pushed && request.build_only !== true)) {
+            lines = ['## Image publication unconfirmed', '',
+              'Some tags may already exist. Check the private run before retrying.'];
+          } else {
+            const count = images.length;
+            const total = count * platforms.length;
+            lines = pushed ? [
+              '## ' + count + (count === 1 ? ' image' : ' images') + ' pushed', '',
+              '**' + total + (total === 1 ? ' platform image' : ' platform images') + '** on ' +
+                platforms.join(' and ') + '. Extra tags such as latest do not increase the count.',
+            ] : ['## 0 images pushed (build only)'];
+            lines.push('', '| Image | ' + platforms.join(' | ') + ' |',
+              '| --- |' + ' --- |'.repeat(platforms.length));
+            for (const image of images) {
+              const cell = pushed ? ' Pushed |' : ' Built locally |';
+              lines.push('| ' + image + ' |' + cell.repeat(platforms.length));
+            }
+          }
+          const summary = lines.join('\n') + '\n';
+          console.log(summary);
+          appendFileSync(GITHUB_STEP_SUMMARY, summary);
           NODE
