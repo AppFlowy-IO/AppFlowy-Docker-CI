@@ -1,0 +1,111 @@
+name: Wait for private image publication
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      request:
+        type: string
+        required: true
+    secrets:
+      RELEASE_ACTIONS_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    # Each environment is restricted to main and holds an Actions-only credential for one target.
+    environment: ${{ inputs.repository }}
+    steps:
+      # No checkout, registry login, cache, private logs or artifact downloads in this repository.
+      - name: Validate the release origin
+        env:
+          TARGET: ${{ inputs.repository }}
+        run: |
+          [[ "$GITHUB_REPOSITORY" == AppFlowy-IO/AppFlowy-Docker-CI && "$GITHUB_REF" == refs/heads/main ]] || exit 1
+          case "$TARGET" in
+            AppFlowy-Cloud-Premium|AppFlowy-Admin) ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Dispatch once and follow the exact run
+        env:
+          ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}
+          TARGET: ${{ inputs.repository }}
+          REQUEST: ${{ inputs.request }}
+        run: |
+          exec node --input-type=module <<'NODE'
+          import { setTimeout as wait } from 'node:timers/promises';
+          const { TARGET, REQUEST, ACTIONS_TOKEN } = process.env;
+          const url = 'https://api.github.com/repos/AppFlowy-IO/' + TARGET + '/actions/';
+          const file = 'publish_self_host_images.yml';
+          // Never print a private API response or retry an ambiguous dispatch.
+          async function api(path, method = 'GET', body) {
+            const res = await fetch(url + path, {
+              method, redirect: 'error', signal: AbortSignal.timeout(15000),
+              headers: {
+                Authorization: 'Bearer ' + ACTIONS_TOKEN,
+                'Content-Type': 'application/json',
+                'X-GitHub-Api-Version': '2026-03-10',
+              },
+              body: body && JSON.stringify(body),
+            });
+            if (!res.ok) throw new Error('API request failed');
+            if (res.status !== 204) return res.json();
+          }
+
+          let runId;
+          let cancelled = false;
+          let finished = false;
+          async function cancel() {
+            cancelled = true;
+            if (!runId || finished) return;
+            finished = true;
+            try {
+              await api('runs/' + runId + '/cancel', 'POST');
+            } catch {
+              console.error('Check cancellation in the private repository.');
+            }
+            process.exit(1);
+          }
+          process.once('SIGINT', cancel);
+          process.once('SIGTERM', cancel);
+          try {
+            if (!ACTIONS_TOKEN) throw new Error();
+            const result = await api('workflows/' + file + '/dispatches', 'POST',
+              { ref: 'main', inputs: { request: REQUEST } });
+            if (!Number.isSafeInteger(result.workflow_run_id) || result.workflow_run_id < 1) throw new Error();
+            runId = result.workflow_run_id;
+            if (cancelled) await cancel();
+            console.log('Private build started.');
+            let failures = 0;
+            for (let poll = 0; poll < 660; poll++) {
+              await wait(20000);
+              let run;
+              try {
+                run = await api('runs/' + runId);
+                failures = 0;
+              } catch {
+                if (++failures < 5) continue;
+                throw new Error();
+              }
+              if (run.id !== runId || run.path !== '.github/workflows/' + file ||
+                  run.event !== 'workflow_dispatch' || run.head_branch !== 'main') throw new Error();
+              if (run.status !== 'completed') continue;
+              finished = true;
+              if (run.conclusion !== 'success') throw new Error();
+              console.log('Private image publication succeeded.');
+              break;
+            }
+            if (!finished) throw new Error();
+          } catch {
+            console.error('::error::Private publication failed or could not be verified. Check the private Actions run.');
+            process.exitCode = 1;
+            await cancel();
+          }
+          NODE
