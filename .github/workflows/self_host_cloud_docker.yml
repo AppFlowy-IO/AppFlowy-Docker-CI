@@ -78,7 +78,6 @@ jobs:
   build:
     uses: ./.github/workflows/private_image_build.yml
     with:
-      repository: AppFlowy-Cloud-Premium
       request: ${{ toJSON(inputs) }}
     secrets:
       RELEASE_ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}

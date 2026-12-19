@@ -3,9 +3,6 @@ name: Wait for private image publication
 on:
   workflow_call:
     inputs:
-      repository:
-        type: string
-        required: true
       request:
         type: string
         required: true
@@ -19,32 +16,25 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 230
-    # Each environment is restricted to main and holds an Actions-only credential for one target.
-    environment: ${{ inputs.repository }}
+    # Only main can use the environment with the Cloud dispatch credential.
+    environment: AppFlowy-Cloud-Premium
     steps:
       # No checkout, registry login, cache, private logs or artifact downloads in this repository.
       - name: Validate the release origin
-        env:
-          TARGET: ${{ inputs.repository }}
         run: |
           [[ "$GITHUB_REPOSITORY" == AppFlowy-IO/AppFlowy-Docker-CI && "$GITHUB_REF" == refs/heads/main ]] || exit 1
-          case "$TARGET" in
-            AppFlowy-Cloud-Premium|AppFlowy-Admin) ;;
-            *) exit 1 ;;
-          esac
 
       - name: Dispatch once and follow the exact run
         id: dispatch
         env:
           ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}
-          TARGET: ${{ inputs.repository }}
           REQUEST: ${{ inputs.request }}
         run: |
           exec node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';
           import { setTimeout as wait } from 'node:timers/promises';
-          const { TARGET, REQUEST, ACTIONS_TOKEN } = process.env;
-          const url = 'https://api.github.com/repos/AppFlowy-IO/' + TARGET + '/actions/';
+          const { REQUEST, ACTIONS_TOKEN } = process.env;
+          const url = 'https://api.github.com/repos/AppFlowy-IO/AppFlowy-Cloud-Premium/actions/';
           const file = 'publish_self_host_images.yml';
           // Never print a private API response or retry an ambiguous dispatch.
           async function api(path, method = 'GET', body) {
@@ -139,30 +129,24 @@ jobs:
       - name: Show pushed images and platforms
         if: ${{ !cancelled() && steps.dispatch.outcome != 'skipped' }}
         env:
-          TARGET: ${{ inputs.repository }}
           REQUEST: ${{ inputs.request }}
           RESULT: ${{ steps.dispatch.outcome }}
           PUBLISHED: ${{ steps.dispatch.outputs.published }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';
-          const { TARGET, REQUEST, RESULT, PUBLISHED, GITHUB_STEP_SUMMARY } = process.env;
+          const { REQUEST, RESULT, PUBLISHED, GITHUB_STEP_SUMMARY } = process.env;
           // Render only fixed labels selected by public inputs. Never echo arbitrary inputs.
           const request = JSON.parse(REQUEST);
           const images = [];
-          if (TARGET === 'AppFlowy-Admin') {
-            images.push('Admin Frontend (premium)');
-            if (request.push_public) images.push('Admin Frontend (public)');
-          } else {
-            if (request.push_appflowy_cloud) images.push('Cloud', 'Worker');
-            if (request.push_gotrue) images.push('GoTrue');
-            if (request.push_appflowy_ai) images.push('AI');
-            if (request.push_appflowy_search) images.push('Search');
-            if (request.push_appflowy_mcp) images.push('MCP');
-            if (request.push_appflowy_log_collector) images.push('Log collector');
-            if (request.push_appflowy_backup) {
-              images.push('Backup PG16', 'Backup PG17', 'Backup PG18');
-            }
+          if (request.push_appflowy_cloud) images.push('Cloud', 'Worker');
+          if (request.push_gotrue) images.push('GoTrue');
+          if (request.push_appflowy_ai) images.push('AI');
+          if (request.push_appflowy_search) images.push('Search');
+          if (request.push_appflowy_mcp) images.push('MCP');
+          if (request.push_appflowy_log_collector) images.push('Log collector');
+          if (request.push_appflowy_backup) {
+            images.push('Backup PG16', 'Backup PG17', 'Backup PG18');
           }
           const platforms = request.build_arm64 ? ['AMD64', 'ARM64'] : ['AMD64'];
           let lines;

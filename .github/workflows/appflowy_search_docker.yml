@@ -35,7 +35,6 @@ jobs:
   build:
     uses: ./.github/workflows/private_image_build.yml
     with:
-      repository: AppFlowy-Cloud-Premium
       request: |
         {
           "appflowy_cloud_branch": ${{ toJSON(inputs.appflowy_cloud_branch) }},
