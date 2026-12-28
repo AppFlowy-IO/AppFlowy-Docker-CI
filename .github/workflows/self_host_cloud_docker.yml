@@ -9,7 +9,7 @@ on:
         required: true
         default: "main"
       gotrue_branch:
-        description: "Cloud Premium branch whose Dockerfile pins private appflowy-auth"
+        description: "Cloud Premium wrapper branch. Auth always builds from its latest main commit."
         required: true
         default: "main"
       appflowy_ai_branch:

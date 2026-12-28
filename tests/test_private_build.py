@@ -87,11 +87,12 @@ def dispatch(case, request='{"push_appflowy_cloud":true}'):
 class Dispatch(unittest.TestCase):
     def test_gotrue_uses_private_builder_and_preserves_wrapper_branch(self):
         request = {"push_gotrue": True, "gotrue_branch": "stable",
-                   "gotrue_repository": "other/repo"}
+                   "gotrue_repository": "other/repo", "gotrue_auth_ref": "other-branch"}
         result, _ = dispatch("success", json.dumps(request))
         self.assertEqual(result.returncode, 0, result)
         calls = json.loads(result.stdout.splitlines()[-1])
         request["gotrue_repository"] = "AppFlowy-IO/appflowy-auth"
+        request["gotrue_auth_ref"] = "main"
         self.assertEqual(json.loads(calls[0][2]["inputs"]["request"]), request)
         for workflow in ("self_host_cloud_docker", "private_image_build"):
             self.assertNotIn("APPFLOWY_AUTH_READ_TOKEN", str(jobs(workflow)))
