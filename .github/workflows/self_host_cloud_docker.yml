@@ -9,7 +9,7 @@ on:
         required: true
         default: "main"
       gotrue_branch:
-        description: "GoTrue branch (from AppFlowy-Cloud-Premium)"
+        description: "Cloud Premium branch whose Dockerfile pins private appflowy-auth"
         required: true
         default: "main"
       appflowy_ai_branch:
@@ -26,7 +26,7 @@ on:
         required: false
         default: false
       push_gotrue:
-        description: "Push GoTrue image to registry"
+        description: "Build private AppFlowy Auth and publish the GoTrue image"
         type: boolean
         required: false
         default: false

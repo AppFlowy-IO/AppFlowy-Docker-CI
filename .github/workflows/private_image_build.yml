@@ -87,8 +87,14 @@ jobs:
           process.once('SIGTERM', cancel);
           try {
             if (!ACTIONS_TOKEN) throw new Error();
+            // The public run selects the Cloud wrapper. Its reviewed Dockerfile
+            // pins Auth. Only the private runner may check out either repository.
+            const selection = JSON.parse(REQUEST);
+            if (selection.push_gotrue === true) {
+              selection.gotrue_repository = 'AppFlowy-IO/appflowy-auth';
+            }
             const result = await api('workflows/' + file + '/dispatches', 'POST',
-              { ref: 'main', inputs: { request: REQUEST } });
+              { ref: 'main', inputs: { request: JSON.stringify(selection) } });
             if (!Number.isSafeInteger(result.workflow_run_id) || result.workflow_run_id < 1) throw new Error();
             runId = result.workflow_run_id;
             if (cancelled) await cancel();

@@ -24,6 +24,12 @@ Standalone Search in build-only mode reports zero pushes.
 
 ## Setup
 
+GoTrue uses the same private builder as Cloud. The existing `gotrue_branch` input
+selects a Cloud Premium branch. Its `docker/gotrue/Dockerfile` pins a reviewed
+`AppFlowy-IO/appflowy-auth` commit on `main`. Keep Auth read credentials
+exclusively in Premium. Install its private checkout workflow and pin before
+enabling this dispatcher. The public workflow receives only release status.
+
 1. Install `.github/workflows/publish_self_host_images.yml` on `main` in
    `AppFlowy-Cloud-Premium` first. Confirm registry credentials there.
 2. Configure the `AppFlowy-Cloud-Premium` GitHub environment in Docker-CI.
