@@ -17,9 +17,11 @@ def jobs(name):
     return yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())["jobs"]
 
 
-def dispatch(case, request='{"push_appflowy_cloud":true}'):
-    steps = jobs("private_image_build")["release"]["steps"]
-    step = next(step for step in steps if step.get("id") == "dispatch")["run"]
+def dispatch(case, request='{"push_appflowy_cloud":true}', *, attempt=1, started=1):
+    workflow = jobs("private_image_build")
+    steps = workflow["release"]["steps"]
+    step = next(step for step in steps if step.get("id") == "verify")["run"]
+    assert step == workflow["start"]["steps"][-1]["run"]
     script = step.split("<<'NODE'\n")[1].rsplit("\nNODE", 1)[0]
     # No credentials, network or wall-clock sleeps in the tests.
     script = script.replace("import { setTimeout as wait } from 'node:timers/promises';",
@@ -27,6 +29,11 @@ def dispatch(case, request='{"push_appflowy_cloud":true}'):
     mock = r"""
     const calls = [];
     const scenario = process.argv[2];
+    const now = 1800000000000;
+    Date.now = () => now + (scenario === 'expired' && process.env.OPERATION === 'follow'
+                             ? 48 * 3600000 : 0);
+    let reads = 0;
+    let rerun = false;
     process.on('exit', () => console.log(JSON.stringify(calls)));
     globalThis.fetch = async (url, options) => {
       if (!url.startsWith('https://api.github.com/repos/AppFlowy-IO/AppFlowy-Cloud-Premium/actions/')) {
@@ -39,11 +46,26 @@ def dispatch(case, request='{"push_appflowy_cloud":true}'):
         return respond({workflow_run_id: scenario === 'missing' ? null : 123});
       }
       if (url.endsWith('/cancel')) return {ok:true,status:202,json:async()=>({})};
+      if (url.includes('/runs?')) {
+        if (scenario === 'transient-list' && calls.length === 1) throw new Error('private-response');
+        if (scenario === 'unmatched') return respond({workflow_runs:[{id:456}]});
+        if (scenario === 'ambiguous-list') return respond({workflow_runs:[{id:123},{id:123}]});
+        if (scenario === 'late-list' && calls.length === 1) return respond({workflow_runs:[]});
+        return respond({workflow_runs:[{id:456}, {id:123}, {id:789}]});
+      }
+      if (url.endsWith('/rerun-failed-jobs')) {
+        rerun = true;
+        if (scenario === 'lost-reply') throw new Error('private-response');
+        return {ok:true,status:201};
+      }
       if (scenario === 'transient' && calls.length === 2) return {ok:false};
-      if (url.endsWith('/attempts/2/jobs?per_page=100')) {
+      if (url.endsWith('/jobs?per_page=100')) {
         if (scenario === 'no-jobs') throw new Error('private-response');
+        const failed = ['failed','skipped','expired','joined-failure'].includes(scenario) ||
+          (scenario === 'retry' || scenario === 'lost-reply') && !rerun;
         const job = {name:'publish', run_id:scenario === 'wrong-job' ? 999 : 123,
-                     conclusion:scenario === 'skipped' ? 'skipped' : 'success'};
+                     run_attempt:scenario === 'wrong-attempt' ? 1 : rerun ? 3 : 2,
+                     conclusion:scenario === 'partial' ? 'failure' : failed ? 'skipped' : 'success'};
         const other = {name:'private-response', conclusion:'success'};
         return respond({jobs:scenario === 'duplicate' ? [job, job] : [other, job]});
       }
@@ -51,24 +73,41 @@ def dispatch(case, request='{"push_appflowy_cloud":true}'):
         process.emit('SIGINT');
         await new Promise(() => {});
       }
+      reads++;
+      const stale = rerun && reads === 2;
+      const failed = ['failed','partial','expired','lost-reply','joined-failure'].includes(scenario) ||
+        (scenario === 'retry' && (!rerun || stale));
       return respond({
         id: scenario === 'wrong' ? 999 : 123,
-        run_attempt: 2,
+        run_attempt: rerun && !stale ? 3 : 2,
         head_branch:scenario === 'other-branch' ? 'other' : 'main',
         path:'.github/workflows/publish_self_host_images.yml', event:'workflow_dispatch',
-        status:'completed', conclusion:scenario === 'failed' ? 'failure' : 'success',
+        status:['active','joined-failure'].includes(scenario) && reads === 1 ? 'in_progress' : 'completed',
+        conclusion:scenario === 'cancelled' ? 'cancelled' : failed ? 'failure' : 'success',
         display_title:'private-response',
       });
     };
     """
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "outputs"
-        env = {"REQUEST": request}
-        result = subprocess.run(
-            [shutil.which("node"), "--input-type=module", "-", case],
-            input=mock + script, text=True, capture_output=True,
-            env=env | {"ACTIONS_TOKEN": "fake", "GITHUB_OUTPUT": str(output)},
-        )
+        env = {"REQUEST": request, "GITHUB_RUN_ID": "1001"}
+        def execute(operation, public_attempt, path, receipt=""):
+            return subprocess.run(
+                [shutil.which("node"), "--input-type=module", "-", case],
+                input=mock + script, text=True, capture_output=True,
+                env=env | {"ACTIONS_TOKEN": "fake", "GITHUB_OUTPUT": str(path),
+                           "GITHUB_RUN_ATTEMPT": str(public_attempt), "OPERATION": operation,
+                           "RECEIPT": receipt},
+            )
+        receipt_file = Path(tmp) / "receipt"
+        result = execute("start", started, receipt_file)
+        if result.returncode == 0:
+            receipt = receipt_file.read_text().strip().removeprefix("receipt=") if receipt_file.exists() else ""
+            start = result
+            result = execute("follow", attempt, output, receipt)
+            calls = json.loads(start.stdout.splitlines()[-1]) + json.loads(result.stdout.splitlines()[-1])
+            result.stdout = start.stdout + result.stdout + json.dumps(calls)
+            result.stderr = start.stderr + result.stderr
         if output.exists():
             assert output.read_text() == "published=true\n"
         summary = Path(tmp) / "summary"
@@ -106,9 +145,15 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(workflow.name, "appflowy_web_docker.yml")
                 self.assertIn("repository: AppFlowy-IO/AppFlowy-Web", text)
                 self.assertIn("persist-credentials: false", text)
-        release = jobs("private_image_build")["release"]
-        self.assertEqual(release["runs-on"], "ubuntu-24.04")
-        self.assertEqual(release["environment"], "AppFlowy-Cloud-Premium")
+        workflow = jobs("private_image_build")
+        for job in ("start", "release"):
+            self.assertEqual(workflow[job]["runs-on"], "ubuntu-24.04")
+            self.assertEqual(workflow[job]["environment"], "AppFlowy-Cloud-Premium")
+            self.assertIn("refs/heads/main", workflow[job]["steps"][0]["run"])
+        self.assertEqual(workflow["release"]["needs"], "start")
+        self.assertEqual(workflow["start"]["outputs"], {"receipt": "${{ steps.dispatch.outputs.receipt }}"})
+        self.assertEqual(workflow["release"]["steps"][1]["env"]["RECEIPT"],
+                         "${{ needs.start.outputs.receipt }}")
 
     def test_public_workflows_have_no_source_or_storage_steps(self):
         self.assertFalse((WORKFLOWS / "admin_frontend_docker.yml").exists())
@@ -129,7 +174,7 @@ class Dispatch(unittest.TestCase):
 
     def test_dispatch_exact_run_and_fail_closed(self):
         for case in ["success", "transient", "ambiguous", "missing", "wrong", "other-branch",
-                     "cancel", "failed", "skipped", "duplicate", "wrong-job", "no-jobs"]:
+                     "cancel", "failed", "skipped", "duplicate", "wrong-job", "wrong-attempt", "no-jobs"]:
             with self.subTest(case=case):
                 result, summary = dispatch(case)
                 self.assertNotIn("private-response", result.stdout + result.stderr + summary)
@@ -142,7 +187,8 @@ class Dispatch(unittest.TestCase):
                 if case in ("ambiguous", "missing"):
                     self.assertEqual(len(calls), 1)
                 else:
-                    self.assertEqual(calls[1][:2], ["runs/123", "GET"])
+                    self.assertIn("workflow_dispatch", calls[1][0])
+                    self.assertEqual(calls[2][:2], ["runs/123", "GET"])
                 if case == "cancel":
                     self.assertEqual(calls[-1][:2], ["runs/123/cancel", "POST"])
                 if result.returncode == 0:
@@ -154,6 +200,36 @@ class Dispatch(unittest.TestCase):
                     self.assertIn("unconfirmed", summary)
                     self.assertNotIn("Pushed", summary)
                     self.assertNotIn("0 images", summary)
+
+    def test_retry_resumes_only_the_original_failed_private_run(self):
+        result, summary = dispatch("retry", attempt=2)
+        self.assertEqual(result.returncode, 0, result)
+        calls = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual([c[0] for c in calls if c[1] == "POST"],
+                         ["workflows/publish_self_host_images.yml/dispatches",
+                          "runs/123/rerun-failed-jobs"])
+        self.assertEqual(calls[-1][0], "runs/123/attempts/3/jobs?per_page=100")
+        self.assertIn("Pushed", summary)
+
+    def test_resume_joins_existing_success_and_fails_closed_on_uncertainty(self):
+        for case in ("active", "success", "late-list", "transient-list", "lost-reply", "partial",
+                     "failed", "joined-failure", "unmatched", "ambiguous-list", "cancelled",
+                     "expired", "ambiguous", "missing", "wrong", "other-branch", "wrong-attempt"):
+            with self.subTest(case=case):
+                result, summary = dispatch(case, attempt=3)
+                self.assertNotIn("private-response", result.stdout + result.stderr + summary)
+                calls = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(sum(c[0].endswith("dispatches") for c in calls), 1)
+                self.assertEqual(sum(c[0].endswith("rerun-failed-jobs") for c in calls),
+                                 int(case in ("lost-reply", "failed")))
+                passed = case in ("active", "success", "late-list", "transient-list")
+                self.assertEqual(result.returncode == 0, passed, result)
+                self.assertEqual("Pushed" in summary, passed)
+
+    def test_full_rerun_does_not_automatically_retry_a_new_failure(self):
+        result, _ = dispatch("failed", attempt=3, started=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("rerun-failed-jobs", result.stdout)
 
     def test_full_release_counts_images_once_per_variant(self):
         flags = {name: True for name in (

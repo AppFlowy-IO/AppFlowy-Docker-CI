@@ -13,27 +13,33 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  # Re-run failed jobs keeps this job's output. Re-run all jobs dispatches a fresh build.
+  start:
     runs-on: ubuntu-24.04
-    timeout-minutes: 230
+    timeout-minutes: 5
     # Only main can use the environment with the Cloud dispatch credential.
     environment: AppFlowy-Cloud-Premium
+    outputs:
+      receipt: ${{ steps.dispatch.outputs.receipt }}
     steps:
       # No checkout, registry login, cache, private logs or artifact downloads in this repository.
-      - name: Validate the release origin
+      - &validate_origin
+        name: Validate the release origin
         run: |
           [[ "$GITHUB_REPOSITORY" == AppFlowy-IO/AppFlowy-Docker-CI && "$GITHUB_REF" == refs/heads/main ]] || exit 1
 
-      - name: Dispatch once and follow the exact run
+      - name: Dispatch the private build once
         id: dispatch
         env:
           ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}
           REQUEST: ${{ inputs.request }}
-        run: |
+          OPERATION: start
+        run: &private_build |
           exec node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
           import { appendFileSync } from 'node:fs';
           import { setTimeout as wait } from 'node:timers/promises';
-          const { REQUEST, ACTIONS_TOKEN } = process.env;
+          const { REQUEST, ACTIONS_TOKEN, OPERATION, RECEIPT, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env;
           const url = 'https://api.github.com/repos/AppFlowy-IO/AppFlowy-Cloud-Premium/actions/';
           const file = 'publish_self_host_images.yml';
           // Never print a private API response or retry an ambiguous dispatch.
@@ -48,25 +54,49 @@ jobs:
               body: body && JSON.stringify(body),
             });
             if (!res.ok) throw new Error('API request failed');
-            if (res.status !== 204) return res.json();
+            if (method === 'GET' || path.endsWith('/dispatches')) return res.json();
           }
 
-          // A successful workflow can include skipped jobs. Only the publisher confirms
-          // that all selected manifests were written. Keep private job data out of outputs.
-          async function published(run) {
-            if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return false;
+          // Public job environments are logged. Bind to the exact dispatch response without
+          // passing a private run ID, URL, job list or title through that environment.
+          function fingerprint(id) {
+            return createHash('sha256').update(GITHUB_RUN_ID + '/' + id).digest('hex');
+          }
+
+          async function findRun(started, expected) {
+            // Bound the search to the original dispatch, even on a retry days later.
+            // Never select a run by its tag, by position in the list or by its conclusion.
+            const iso = ms => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
+            const range = iso(started - 120000) + '..' + iso(started + 120000);
+            const path = 'workflows/' + file + '/runs?branch=main&event=workflow_dispatch' +
+              '&per_page=100&created=' + encodeURIComponent(range);
+            for (let i = 0; i < 5; i++) {
+              if (i) await wait(3000);
+              const { workflow_runs } = await api(path).catch(() => ({ workflow_runs: [] }));
+              const matches = workflow_runs.filter(r => Number.isSafeInteger(r.id) &&
+                r.id > 0 && fingerprint(r.id) === expected);
+              if (matches.length === 1) return matches[0].id;
+              if (matches.length > 1) break;
+            }
+            throw new Error();
+          }
+
+          async function publisher(run) {
             const path = 'runs/' + run.id + '/attempts/' + run.run_attempt + '/jobs?per_page=100';
             for (let retry = 0; retry < 3; retry++) {
               try {
                 const { jobs } = await api(path);
                 const publishers = jobs.filter(job => job.name === 'publish');
-                return publishers.length === 1 && publishers[0].run_id === run.id &&
-                  publishers[0].conclusion === 'success';
+                if (publishers.length === 1 && publishers[0].run_id === run.id &&
+                    publishers[0].run_attempt === run.run_attempt) {
+                  return publishers[0].conclusion;
+                }
+                break;
               } catch {
                 if (retry < 2) await wait(2000);
               }
             }
-            return false;
+            throw new Error();
           }
 
           let runId;
@@ -85,8 +115,7 @@ jobs:
           }
           process.once('SIGINT', cancel);
           process.once('SIGTERM', cancel);
-          try {
-            if (!ACTIONS_TOKEN) throw new Error();
+          async function start() {
             // Keep the public wrapper selector independent from the private
             // Auth source. Premium resolves main once for the entire build.
             const selection = JSON.parse(REQUEST);
@@ -94,15 +123,35 @@ jobs:
               selection.gotrue_repository = 'AppFlowy-IO/appflowy-auth';
               selection.gotrue_auth_ref = 'main';
             }
+            const started = Date.now();
             const result = await api('workflows/' + file + '/dispatches', 'POST',
-              { ref: 'main', inputs: { request: JSON.stringify(selection) } });
-            if (!Number.isSafeInteger(result.workflow_run_id) || result.workflow_run_id < 1) throw new Error();
+              { ref: 'main', inputs: { request: JSON.stringify(selection) } }).catch(() => null);
+            if (!Number.isSafeInteger(result?.workflow_run_id) || result.workflow_run_id < 1) {
+              // Fail the dependent job. Re-running failed jobs must not repeat an ambiguous POST.
+              console.error('::warning::Dispatch unconfirmed. Check private Actions before starting a new build.');
+              return;
+            }
             runId = result.workflow_run_id;
             if (cancelled) await cancel();
+            const receipt = [GITHUB_RUN_ATTEMPT, started, fingerprint(runId)].join(':');
+            appendFileSync(process.env.GITHUB_OUTPUT, 'receipt=' + receipt + '\n');
             console.log('Private build started.');
+          }
+
+          async function follow() {
+            const match = /^([1-9]\d*):(\d{13}):([0-9a-f]{64})$/.exec(RECEIPT);
+            if (!match || Number(match[1]) > Number(GITHUB_RUN_ATTEMPT)) {
+              console.error('::error::No confirmed dispatch. Check private Actions before using Re-run all jobs.');
+              throw new Error();
+            }
+            const started = Number(match[2]);
+            runId = await findRun(started, match[3]);
+            if (cancelled) await cancel();
+            let resume = Number(match[1]) < Number(GITHUB_RUN_ATTEMPT);
+            let minimumAttempt = 1;
             let failures = 0;
             for (let poll = 0; poll < 660; poll++) {
-              await wait(20000);
+              if (poll) await wait(20000);
               let run;
               try {
                 run = await api('runs/' + runId);
@@ -112,33 +161,79 @@ jobs:
                 throw new Error();
               }
               if (run.id !== runId || run.path !== '.github/workflows/' + file ||
-                  run.event !== 'workflow_dispatch' || run.head_branch !== 'main') throw new Error();
-              if (run.status !== 'completed') continue;
+                  run.event !== 'workflow_dispatch' || run.head_branch !== 'main' ||
+                  !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) throw new Error();
+              // Join a running attempt. Never start a second retry if the one we joined fails.
+              const retry = resume;
+              resume = false;
+              // GitHub can still report the previous completed attempt after accepting a retry.
+              if (run.run_attempt < minimumAttempt || run.status !== 'completed') continue;
               finished = true;
+              if (run.conclusion === 'failure') {
+                // A failed publish may have moved some tags. Require manual review in that case.
+                if (await publisher(run) !== 'skipped') throw new Error();
+                if (Date.now() - started >= 48 * 3600000) {
+                  console.error('::error::Retry window expired. Use Re-run all jobs for a fresh build.');
+                  throw new Error();
+                }
+                if (!retry) {
+                  console.error('::error::Build failed before publication. Use Re-run failed jobs to resume.');
+                  throw new Error();
+                }
+                if (cancelled) throw new Error();
+                await api('runs/' + runId + '/rerun-failed-jobs', 'POST');
+                minimumAttempt = run.run_attempt + 1;
+                finished = false;
+                if (cancelled) await cancel();
+                console.log('Retrying failed private jobs.');
+                continue;
+              }
               if (run.conclusion !== 'success') throw new Error();
               if (JSON.parse(REQUEST).build_only === true) {
                 console.log('Private build succeeded. Publication was disabled.');
                 break;
               }
-              if (!await published(run)) throw new Error();
+              if (await publisher(run) !== 'success') throw new Error();
               appendFileSync(process.env.GITHUB_OUTPUT, 'published=true\n');
               console.log('Private image publication succeeded.');
               break;
             }
             if (!finished) throw new Error();
+          }
+
+          try {
+            if (!ACTIONS_TOKEN) throw new Error();
+            if (OPERATION === 'start') await start();
+            else if (OPERATION === 'follow') await follow();
+            else throw new Error();
           } catch {
             console.error('::error::Private publication failed or could not be verified. Check the private Actions run.');
             process.exitCode = 1;
-            await cancel();
+            if (cancelled) await cancel();
           }
           NODE
 
+  release:
+    needs: start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    environment: AppFlowy-Cloud-Premium
+    steps:
+      - *validate_origin
+      - name: Follow the original run and verify publication
+        id: verify
+        env:
+          ACTIONS_TOKEN: ${{ secrets.RELEASE_ACTIONS_TOKEN }}
+          REQUEST: ${{ inputs.request }}
+          OPERATION: follow
+          RECEIPT: ${{ needs.start.outputs.receipt }}
+        run: *private_build
       - name: Show pushed images and platforms
-        if: ${{ !cancelled() && steps.dispatch.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.verify.outcome != 'skipped' }}
         env:
           REQUEST: ${{ inputs.request }}
-          RESULT: ${{ steps.dispatch.outcome }}
-          PUBLISHED: ${{ steps.dispatch.outputs.published }}
+          RESULT: ${{ steps.verify.outcome }}
+          PUBLISHED: ${{ steps.verify.outputs.published }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';

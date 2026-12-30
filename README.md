@@ -22,6 +22,22 @@ that run attempt and writes only a confirmation flag. Detailed test results stay
 A failed or unverifiable publication has no confirmed count and can leave partial tags.
 Standalone Search in build-only mode reports zero pushes.
 
+## Retry a Cloud release
+
+If a build or smoke test failed before publication, choose **Re-run failed jobs** on the
+original **Docker-CI** run within 48 hours. The successful start job keeps a reference to
+that private build. Docker-CI waits for an active attempt, verifies an existing success, or
+requests one retry of the failed jobs. After publication succeeds, the usual commercial
+notification can run. A retry in the private repository alone cannot send that notification.
+
+**Re-run all jobs** starts a fresh build and can select newer branch revisions. Use it if the
+original build inputs have expired or a runner lost them. A new release request is necessary
+to pick up changes to this public workflow.
+
+If dispatch was unconfirmed, the release was cancelled, or publication itself failed,
+check the private run and registry before requesting a new build. Another build may still
+be running or some tags may already have changed.
+
 ## Setup
 
 GoTrue uses the same private builder as Cloud. The existing `gotrue_branch` input
@@ -47,9 +63,7 @@ receives only release status.
    architectures, private job results and absence of public Actions artifacts and caches
    before using an ordinary release tag.
 
-For a failed or cancelled request, check the matching private workflow before retrying.
-A dispatch timeout can leave a running publisher. A cancelled publisher may already have
-written registry tags. Do not rerun old workflows with private checkout credentials.
+Do not rerun old workflows with private checkout credentials.
 
 ## Offline checks
 
